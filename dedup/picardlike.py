@@ -301,7 +301,7 @@ def group_key_str(entry, bam):
         ref2 = bam.get_reference_name(entry.read2_ref) if bam is not None else str(entry.read2_ref)
         key += f"/{ref2}:{entry.read2_coord}"
     if entry.barcode_value:
-        key += f":bc={entry.barcode_value[:8]}"
+        key += f":bc={entry.barcode_value}"
     return key
 
 
