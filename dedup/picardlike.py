@@ -161,6 +161,50 @@ def mismatch_signature_str(sig):
     return ";".join(parts)
 
 
+def _filter_overlap_disagreements(read1, read2, sig1, sig2):
+    """Drop events from sig1/sig2 at positions where the two mates' aligned
+    spans overlap and they disagree. This is likely a seq/alignment error.
+    Substitutions are compared by base at a position; indels are compared
+    by length at a given (op, position). An indel reported by only one
+    mate, or with a different length, where the other mate covers that
+    position is dropped the same way. 
+    """
+    if read1.reference_end is None or read2.reference_end is None:
+        return sig1, sig2
+    ov_start = max(read1.reference_start, read2.reference_start)
+    ov_end = min(read1.reference_end, read2.reference_end)
+    if ov_end <= ov_start:
+        return sig1, sig2
+
+    drop1, drop2 = set(), set()
+
+    subs1 = {ev[0]: ev[1] for ev in sig1 if isinstance(ev[0], int) and ov_start <= ev[0] < ov_end}
+    subs2 = {ev[0]: ev[1] for ev in sig2 if isinstance(ev[0], int) and ov_start <= ev[0] < ov_end}
+    for pos in subs1.keys() | subs2.keys():
+        b1, b2 = subs1.get(pos), subs2.get(pos)
+        if b1 != b2:
+            if b1 is not None:
+                drop1.add((pos, b1))
+            if b2 is not None:
+                drop2.add((pos, b2))
+
+    indels1 = {(ev[0], ev[1]): ev[2] for ev in sig1 if isinstance(ev[0], str) and ov_start <= ev[1] < ov_end}
+    indels2 = {(ev[0], ev[1]): ev[2] for ev in sig2 if isinstance(ev[0], str) and ov_start <= ev[1] < ov_end}
+    for op_pos in indels1.keys() | indels2.keys():
+        l1, l2 = indels1.get(op_pos), indels2.get(op_pos)
+        if l1 != l2:
+            if l1 is not None:
+                drop1.add((op_pos[0], op_pos[1], l1))
+            if l2 is not None:
+                drop2.add((op_pos[0], op_pos[1], l2))
+
+    if drop1:
+        sig1 = sig1 - drop1
+    if drop2:
+        sig2 = sig2 - drop2
+    return sig1, sig2
+
+
 def _ensure_signatures(chunk, bam2):
     """Lazily populate sig/sub_quals for entries in chunk by re-reading each
     mate's original record via its stored file offset. No-op for entries
@@ -169,10 +213,13 @@ def _ensure_signatures(chunk, bam2):
         if e._sig_ready:
             continue
         bam2.seek(e.file_offset1)
-        e.sig1, e.sub_quals1 = mismatch_signature(next(bam2), DEFAULT_MIN_BQ)
+        read1 = next(bam2)
+        e.sig1, e.sub_quals1 = mismatch_signature(read1, DEFAULT_MIN_BQ)
         if e.is_paired:
             bam2.seek(e.file_offset2)
-            e.sig2, e.sub_quals2 = mismatch_signature(next(bam2), DEFAULT_MIN_BQ)
+            read2 = next(bam2)
+            e.sig2, e.sub_quals2 = mismatch_signature(read2, DEFAULT_MIN_BQ)
+            e.sig1, e.sig2 = _filter_overlap_disagreements(read1, read2, e.sig1, e.sig2)
         e._sig_ready = True
 
 
