@@ -161,6 +161,21 @@ def mismatch_signature_str(sig):
     return ";".join(parts)
 
 
+def _ensure_signatures(chunk, bam2):
+    """Lazily populate sig/sub_quals for entries in chunk by re-reading each
+    mate's original record via its stored file offset. No-op for entries
+    already loaded, so callers can call this freely without duplicate I/O."""
+    for e in chunk:
+        if e._sig_ready:
+            continue
+        bam2.seek(e.file_offset1)
+        e.sig1, e.sub_quals1 = mismatch_signature(next(bam2), DEFAULT_MIN_BQ)
+        if e.is_paired:
+            bam2.seek(e.file_offset2)
+            e.sig2, e.sub_quals2 = mismatch_signature(next(bam2), DEFAULT_MIN_BQ)
+        e._sig_ready = True
+
+
 def _weighted_diff(sig_a, sig_b, subq_a, subq_b):
     """Symmetric difference between two signatures, discounting disagreements that are better explained by unreliable base quality.
 
@@ -188,7 +203,7 @@ def _weighted_diff(sig_a, sig_b, subq_a, subq_b):
     return d
 
 
-def cluster_by_molecule(chunk, max_diff=DEFAULT_MAX_CLUSTER_DIFF, max_group=500):
+def cluster_by_molecule(chunk, bam2, max_diff=DEFAULT_MAX_CLUSTER_DIFF, max_group=500):
     """Partition chunk into groups estimated to share a source molecule.
 
     Returns a list of sub-lists of chunk's own entries (every entry appears in
@@ -199,6 +214,8 @@ def cluster_by_molecule(chunk, max_diff=DEFAULT_MAX_CLUSTER_DIFF, max_group=500)
         return []
     if n < 2 or n > max_group:
         return [chunk]
+
+    _ensure_signatures(chunk, bam2)
 
     parent = list(range(n))
 
@@ -225,16 +242,16 @@ def cluster_by_molecule(chunk, max_diff=DEFAULT_MAX_CLUSTER_DIFF, max_group=500)
     return list(groups.values())
 
 
-def count_distinct_molecules(chunk, max_diff=DEFAULT_MAX_CLUSTER_DIFF, max_group=500):
+def count_distinct_molecules(chunk, bam2, max_diff=DEFAULT_MAX_CLUSTER_DIFF, max_group=500):
     """Estimated number of distinct source molecules in a duplicate group."""
     if len(chunk) > max_group:
         return None                       # pileup artifact; O(n^2) not worth it
-    return len(cluster_by_molecule(chunk, max_diff, max_group))
+    return len(cluster_by_molecule(chunk, bam2, max_diff, max_group))
 
 
-def _molecule_groups(chunk, split_by_molecule):
+def _molecule_groups(chunk, split_by_molecule, bam2):
     """chunk as-is when split_by_molecule is off; its molecule clusters otherwise."""
-    return cluster_by_molecule(chunk) if split_by_molecule else [chunk]
+    return cluster_by_molecule(chunk, bam2) if split_by_molecule else [chunk]
 
 # -------------------------------------------------------------- #
 
@@ -292,8 +309,9 @@ def group_key_str(entry, bam):
 # start logging. Should usually be set to 1
 MIN_LOG_SIZE = 0
 
-def log_group_stats(logfile, chunk, kind, bam=None):
+def log_group_stats(logfile, chunk, kind, bam2, bam=None):
     """write chunks duplicate group key, sizes and statistics to log file"""
+    _ensure_signatures(chunk, bam2)
     sigs = [(e.sig1, e.sig2) for e in chunk]
     counts = Counter(sigs)
     n_sub_disagree, n_indel_disagree = group_disagreement_positions(sigs)
@@ -302,13 +320,14 @@ def log_group_stats(logfile, chunk, kind, bam=None):
         f"{mismatch_signature_str(s1)}/{mismatch_signature_str(s2)}"
         for s1, s2 in counts
     )
+    cluster_sizes = ",".join(str(c) for c in sorted(counts.values(), reverse=True))
     logfile.write(
         f"{kind}\t"
         f"{group_key_str(chunk[0], bam)}\t"
         f"{len(chunk)}\t"
         f"{len(counts)}\t"
-        f"{max(counts.values())}\t"
-        f"{count_distinct_molecules(chunk)}\t"
+        f"{cluster_sizes}\t"
+        f"{count_distinct_molecules(chunk, bam2)}\t"
         f"{n_sub_disagree}\t"
         f"{n_indel_disagree}\t"
         f"{','.join(sig_strs)}\n"
@@ -352,6 +371,7 @@ class ReadEnds:
         "barcode_value",
         "sig1", "sig2",
         "sub_quals1", "sub_quals2",
+        "_sig_ready",
         "file_offset1", "file_offset2",
     )
 
@@ -373,10 +393,15 @@ class ReadEnds:
         self.is_optical_duplicate = False
         # "" when barcode_tag is not in use, so grouping is unaffected by default.
         self.barcode_value = ""
+        # sig/sub_quals are loaded lazily (see _ensure_signatures) from the
+        # file offsets below, only for groups that actually need them --
+        # computing mismatch_signature for every read up front was the
+        # dominant memory cost on large BAMs.
         self.sig1 = _EMPTY_SIG
         self.sig2 = _EMPTY_SIG
         self.sub_quals1 = _EMPTY_SUBQ
         self.sub_quals2 = _EMPTY_SUBQ
+        self._sig_ready = False
         # BGZF virtual file offsets (AlignmentFile.tell()), one per mate --
         # Allows for quick re-read of original record without keeping read in memory
         self.file_offset1 = None
@@ -412,6 +437,7 @@ class ReadEnds:
         c.sig2 = self.sig2
         c.sub_quals1 = self.sub_quals1
         c.sub_quals2 = self.sub_quals2
+        c._sig_ready = self._sig_ready
         c.file_offset1 = self.file_offset1
         c.file_offset2 = self.file_offset2
         return c
@@ -730,7 +756,6 @@ def build_read_ends(bam, read_name_regex_enabled, optical_dist, barcode_tag=None
         e.read1_index = index
         e.file_offset1 = offset
         e.score = compute_duplicate_score(read)
-        e.sig1, e.sub_quals1 = mismatch_signature(read, DEFAULT_MIN_BQ)
         if read.is_paired and not read.mate_is_unmapped:
             e.read2_ref = read.next_reference_id
         e.library_id, _ = library_id_for(read)
@@ -825,8 +850,6 @@ def _combine_mate(paired, frag, read, optical):
         paired.read2_ref = mates_ref
         paired.read2_coord = mates_coord
         paired.read2_index = frag.read1_index
-        paired.sig2 = frag.sig1
-        paired.sub_quals2 = frag.sub_quals1
         paired.file_offset2 = frag.file_offset1
         paired.orientation = orientation_byte(paired.orientation == R,
                                               read.is_reverse)
@@ -839,14 +862,10 @@ def _combine_mate(paired, frag, read, optical):
         paired.read2_ref = paired.read1_ref
         paired.read2_coord = paired.read1_coord
         paired.read2_index = paired.read1_index
-        paired.sig2 = paired.sig1
-        paired.sub_quals2 = paired.sub_quals1
         paired.file_offset2 = paired.file_offset1
         paired.read1_ref = mates_ref
         paired.read1_coord = mates_coord
         paired.read1_index = frag.read1_index
-        paired.sig1 = frag.sig1
-        paired.sub_quals1 = frag.sub_quals1
         paired.file_offset1 = frag.file_offset1
         paired.orientation = orientation_byte(read.is_reverse,
                                               paired.orientation == R)
@@ -880,7 +899,7 @@ def generate_duplicate_indexes(frag_list, pair_list, index_optical, optical_dist
     ### --- logging diversity ---
     if rmlog:
         logfile = open(rmlog, "w")
-        logfile.write(f"kind\tgroup_key\tn_groupsize\tn_distinct_exact\tn_distinct_exact_max\tn_distinct_clustered\tn_sub_disagreement_positions\tn_indel_disagreement_positions\tsignatures\n")
+        logfile.write(f"kind\tgroup_key\tn_groupsize\tn_distinct_exact\texact_cluster_sizes\tn_distinct_clustered\tn_sub_disagreement_positions\tn_indel_disagreement_positions\tsignatures\n")
     else:
         logfile = None
     ### -------------------------
@@ -890,7 +909,7 @@ def generate_duplicate_indexes(frag_list, pair_list, index_optical, optical_dist
     for chunk in _chunks(pair_list, compare_read2=True):
         ### --- logging diversity ---
         if logfile is not None and len(chunk) > MIN_LOG_SIZE:
-            log_group_stats(logfile, chunk, "pair")
+            log_group_stats(logfile, chunk, "pair", bam2)
         ### -------------------------
         if len(chunk) > 1:
             optical_cluster_count += _mark_pairs(
@@ -914,7 +933,7 @@ def generate_duplicate_indexes(frag_list, pair_list, index_optical, optical_dist
             if logfile is not None and contains_frags:
                 frags_only = [e for e in current if not e.is_paired]
                 if len(frags_only) > MIN_LOG_SIZE:
-                    log_group_stats(logfile, frags_only, "frag")
+                    log_group_stats(logfile, frags_only, "frag", bam2)
             ### -------------------------
             if len(current) > 1 and contains_frags:
                 _mark_fragments(current, contains_pairs, duplicate_indexes, split_by_molecule, bam2,
@@ -927,7 +946,7 @@ def generate_duplicate_indexes(frag_list, pair_list, index_optical, optical_dist
     if logfile is not None and contains_frags:
         frags_only = [e for e in current if not e.is_paired]
         if len(frags_only) > MIN_LOG_SIZE:
-            log_group_stats(logfile, frags_only, "frag")
+            log_group_stats(logfile, frags_only, "frag", bam2)
     ### -------------------------
     if len(current) > 1 and contains_frags:
         _mark_fragments(current, contains_pairs, duplicate_indexes, split_by_molecule, bam2,
@@ -1027,6 +1046,7 @@ def _choose_best(chunk, bam2, use_position_scoring=False):
     """
     if not use_position_scoring:
         return _best(chunk)
+    _ensure_signatures(chunk, bam2)
     if _group_has_indels(chunk):
         return _best(chunk)
     positions1, positions2 = _group_substitution_positions(chunk)
@@ -1041,7 +1061,7 @@ def _mark_pairs(chunk, duplicate_indexes, optical_indexes,
     # When split_by_molecule is set, each estimated source molecule gets its
     # own keeper instead of collapsing the whole chunk to a single survivor.
     optical_cluster_count = 0
-    for molecule in _molecule_groups(chunk, split_by_molecule):
+    for molecule in _molecule_groups(chunk, split_by_molecule, bam2):
         if len(molecule) < 2:
             continue
         best = _choose_best(molecule, bam2, use_position_scoring)
@@ -1071,7 +1091,7 @@ def _mark_fragments(chunk, contains_pairs, duplicate_indexes, split_by_molecule=
             if not e.is_paired:
                 duplicate_indexes.add(e.read1_index)
     else:
-        for molecule in _molecule_groups(chunk, split_by_molecule):
+        for molecule in _molecule_groups(chunk, split_by_molecule, bam2):
             if len(molecule) < 2:
                 continue
             best = _choose_best(molecule, bam2, use_position_scoring)
