@@ -393,10 +393,7 @@ class ReadEnds:
         self.is_optical_duplicate = False
         # "" when barcode_tag is not in use, so grouping is unaffected by default.
         self.barcode_value = ""
-        # sig/sub_quals are loaded lazily (see _ensure_signatures) from the
-        # file offsets below, only for groups that actually need them --
-        # computing mismatch_signature for every read up front was the
-        # dominant memory cost on large BAMs.
+        # sig/sub_quals are loaded lazily (see _ensure_signatures)
         self.sig1 = _EMPTY_SIG
         self.sig2 = _EMPTY_SIG
         self.sub_quals1 = _EMPTY_SUBQ
